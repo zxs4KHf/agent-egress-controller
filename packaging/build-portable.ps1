@@ -47,8 +47,18 @@ try {
     if ($LASTEXITCODE) { throw "Clippy failed" }
     cargo test
     if ($LASTEXITCODE) { throw "Tests failed" }
-    cargo build --release --workspace --locked
+    $trayPackage = cargo pkgid -p aec-tray --locked
+    if ($LASTEXITCODE) { throw "Cannot determine tray package identity" }
+    $buildOutput = cargo build --release --workspace --locked --message-format=json-render-diagnostics
     if ($LASTEXITCODE) { throw "Release build failed" }
+    $trayBuild = $buildOutput | ForEach-Object { ConvertFrom-Json -InputObject $_ } |
+        Where-Object { $_.reason -eq 'build-script-executed' -and $_.package_id -ceq $trayPackage } |
+        Select-Object -Last 1
+    if (-not $trayBuild.out_dir) { throw "Cargo did not report the tray build output directory" }
+    $brandIcon = Join-Path $trayBuild.out_dir 'app.ico'
+    if (-not (Test-Path -LiteralPath $brandIcon -PathType Leaf)) {
+        throw "Compiled product icon missing at $brandIcon"
+    }
     $name = "AgentEgressController-$version-portable"
     $dist = Join-Path $repo "dist"
     $output = Join-Path $dist $name
@@ -60,9 +70,7 @@ try {
     foreach ($exe in @("aec-tray.exe", "aec-dev.exe", "aec-relay.exe", "aec-agent.exe", "aec-control.exe")) {
         Copy-Item -LiteralPath (Join-Path $repo "target/release/$exe") -Destination (Join-Path $output $exe)
     }
-    $brandIcon = Get-ChildItem -Path (Join-Path $repo 'target/release/build/aec-tray-*/out/app.ico') -File | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1
-    if (-not $brandIcon) { throw 'Compiled product icon missing' }
-    Copy-Item -LiteralPath $brandIcon.FullName -Destination (Join-Path $output 'app.ico')
+    Copy-Item -LiteralPath $brandIcon -Destination (Join-Path $output 'app.ico')
     Copy-Item -LiteralPath $core -Destination (Join-Path $output "bin/aec-mihomo.exe")
     Copy-Item -LiteralPath (Join-Path $repo "packaging/portable/aec-update.ps1") -Destination (Join-Path $output "aec-update.ps1")
     # Immutable presentation revisions let an updater atomically switch only the active pointer.

@@ -101,6 +101,50 @@ fn adding_and_selecting_local_upstreams_preserves_fixed_identity_and_existing_gp
 }
 
 #[test]
+fn changing_the_xxyun_mixed_port_only_updates_its_endpoint() {
+    let ports = CorePorts::default();
+    let clash = upstream::Command::Save {
+        name: "Clash".into(),
+        host: "127.0.0.1".into(),
+        port: 7897,
+        protocol: UpstreamProto::Http,
+    };
+    let managed = upstream::plan(&configured(), &clash, ports).unwrap();
+    let edit = upstream::Command::Save {
+        name: "xxyun".into(),
+        host: "127.0.0.1".into(),
+        port: 17890,
+        protocol: UpstreamProto::Http,
+    };
+    for selected in ["xxyun", "Clash"] {
+        let before = upstream::plan(
+            &managed,
+            &upstream::Command::Select {
+                name: selected.into(),
+            },
+            ports,
+        )
+        .unwrap();
+        let after = upstream::plan(&before, &edit, ports).unwrap();
+        let mut expected = before.clone();
+        expected.agent[0]
+            .routing
+            .outbounds
+            .iter_mut()
+            .find(|outbound| outbound.name == "xxyun")
+            .unwrap()
+            .port = 17890;
+        assert_eq!(
+            serde_json::to_value(&after).unwrap(),
+            serde_json::to_value(&expected).unwrap()
+        );
+        let view = upstream::view(&after);
+        assert!(view.bound);
+        assert_eq!(view.selected.as_deref(), Some(selected));
+    }
+}
+
+#[test]
 fn ordinary_tray_route_selection_never_removes_a_protected_domain() {
     let mut original = configured();
     let save = serde_json::from_value(serde_json::json!({"action":"save", "name":"Clash", "host":"127.0.0.1", "port":7890, "protocol":"http"})).unwrap();
