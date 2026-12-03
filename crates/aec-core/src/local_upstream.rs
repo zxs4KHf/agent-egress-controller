@@ -1,6 +1,7 @@
 //! Local proxy management uses existing routing data, never a replacement routing preset.
 use crate::{core::CorePorts, profile::*};
 use serde::{Deserialize, Serialize};
+use std::io::Read;
 
 pub const GROUP: &str = "本机代理上游";
 
@@ -332,6 +333,35 @@ pub struct Probe {
     pub exit_ip: Option<String>,
 }
 
+fn bounded_probe_output(
+    command: &mut std::process::Command,
+) -> std::io::Result<std::process::Output> {
+    use std::process::Stdio;
+
+    // Older curl releases only enforce --max-filesize for a known Content-Length.
+    const LIMIT: u64 = 65536 + 9; // Trace body and the two HTTP codes with separators.
+    let mut child = command.stdout(Stdio::piped()).spawn()?;
+    let mut stdout = Vec::new();
+    let read = child
+        .stdout
+        .take()
+        .expect("piped curl stdout")
+        .take(LIMIT + 1)
+        .read_to_end(&mut stdout);
+    if read.is_err() || stdout.len() as u64 > LIMIT {
+        let _ = child.kill();
+        child.wait()?;
+        return Err(read.err().unwrap_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "trace response too large")
+        }));
+    }
+    Ok(std::process::Output {
+        status: child.wait()?,
+        stdout,
+        stderr: Vec::new(),
+    })
+}
+
 /// Fixed, cookie-free HTTPS probe. No arbitrary URL, credentials, user curlrc, redirects or direct fallback.
 pub fn probe(set: &ProfileSet, name: &str, ports: CorePorts) -> Result<Probe, String> {
     let entry = view(set)
@@ -367,7 +397,7 @@ pub fn probe(set: &ProfileSet, name: &str, ports: CorePorts) -> Result<Probe, St
         use std::os::windows::process::CommandExt;
         command.creation_flags(0x08000000);
     }
-    let output = command
+    command
         .args([
             "-q",
             "--socks5-basic",
@@ -389,11 +419,16 @@ pub fn probe(set: &ProfileSet, name: &str, ports: CorePorts) -> Result<Probe, St
             "https://www.cloudflare.com/cdn-cgi/trace",
         ])
         .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .output();
+        .stderr(std::process::Stdio::null());
+    let output = bounded_probe_output(&mut command);
     let mut http_status = 0;
     let mut exit_ip = None;
     let (status, code, message) = match output {
+        Err(error) if error.kind() == std::io::ErrorKind::InvalidData => (
+            "unknown",
+            "UPSTREAM_HTTPS_UNVERIFIED",
+            "测试站响应过大，未取得出口 IP",
+        ),
         Err(_) => (
             "unknown",
             "UPSTREAM_PROBE_UNAVAILABLE",
