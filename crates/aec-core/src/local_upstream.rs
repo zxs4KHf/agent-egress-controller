@@ -328,6 +328,8 @@ pub struct Probe {
     pub checked_at_unix_ms: u128,
     pub elapsed_ms: u128,
     pub http_status: u16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exit_ip: Option<String>,
 }
 
 /// Fixed, cookie-free HTTPS probe. No arbitrary URL, credentials, user curlrc, redirects or direct fallback.
@@ -380,10 +382,8 @@ pub fn probe(set: &ProfileSet, name: &str, ports: CorePorts) -> Result<Probe, St
             "8",
             "--max-filesize",
             "65536",
-            "--output",
-            if cfg!(windows) { "NUL" } else { "/dev/null" },
             "--write-out",
-            "%{http_code} %{http_connect}",
+            "\n%{http_code} %{http_connect}",
             "--user-agent",
             crate::http::USER_AGENT,
             "https://www.cloudflare.com/cdn-cgi/trace",
@@ -392,6 +392,7 @@ pub fn probe(set: &ProfileSet, name: &str, ports: CorePorts) -> Result<Probe, St
         .stderr(std::process::Stdio::null())
         .output();
     let mut http_status = 0;
+    let mut exit_ip = None;
     let (status, code, message) = match output {
         Err(_) => (
             "unknown",
@@ -399,8 +400,9 @@ pub fn probe(set: &ProfileSet, name: &str, ports: CorePorts) -> Result<Probe, St
             "无法启动系统 curl，未取得网络证据",
         ),
         Ok(out) => {
-            let body = String::from_utf8_lossy(&out.stdout);
-            let mut fields = body.split_whitespace();
+            let response = String::from_utf8_lossy(&out.stdout);
+            let (body, metrics) = response.rsplit_once('\n').unwrap_or_default();
+            let mut fields = metrics.split_whitespace();
             http_status = fields.next().and_then(|v| v.parse().ok()).unwrap_or(0);
             let connect_status = fields
                 .next()
@@ -413,6 +415,9 @@ pub fn probe(set: &ProfileSet, name: &str, ports: CorePorts) -> Result<Probe, St
                     "代理要求认证；当前管理器仅支持免认证本机端口",
                 )
             } else if out.status.success() && http_status == 200 {
+                exit_ip = crate::providers::parse_cf_trace(body)
+                    .ok()
+                    .map(|trace| trace.ip);
                 (
                     "pass",
                     "UPSTREAM_HTTPS_OK",
@@ -444,6 +449,7 @@ pub fn probe(set: &ProfileSet, name: &str, ports: CorePorts) -> Result<Probe, St
         code,
         message,
         http_status,
+        exit_ip,
         elapsed_ms: started.elapsed().as_millis(),
         checked_at_unix_ms: std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)

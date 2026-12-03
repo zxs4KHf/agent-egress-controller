@@ -475,6 +475,7 @@ fn an_auth_required_loopback_proxy_is_not_reported_as_usable_or_selected() {
     server.join().unwrap();
     assert_eq!(result.status, "fail");
     assert_eq!(result.code, "UPSTREAM_AUTH_REQUIRED");
+    assert!(result.exit_ip.is_none());
     assert_eq!(upstream::view(&saved).selected.as_deref(), Some("xxyun"));
 }
 

@@ -123,6 +123,8 @@ async function run() {
     assert.deepEqual(await dashboard.locator('.site-item .domain').allTextContents(),protectedBefore,'upstream switch never changes protected sites');
     await dashboard.locator('[data-upstream="xxyun"]').getByRole('button',{name:'使用',exact:true}).click();
     await dashboard.locator('#upstreamSummary').filter({hasText:'xxyun'}).waitFor();
+    await dashboard.locator('[data-upstream="xxyun"]').getByRole('button',{name:'检测',exact:true}).click();
+    await dashboard.locator('#upstreamEvidence').filter({hasText:'xxyun 出口 IP：203.0.113.7'}).waitFor({timeout:5000});
     await dashboard.locator('[data-upstream="Clash"]').getByRole('button',{name:'删除',exact:true}).click();
     await dashboard.locator('[data-upstream="Clash"]').waitFor({state:'detached'});
     await dashboard.locator('#rulesPanel summary').click();assert.equal(await dashboard.locator('#rulesPanel').getAttribute('open'),null);
