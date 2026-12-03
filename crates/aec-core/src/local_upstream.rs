@@ -1,6 +1,7 @@
 //! Local proxy management uses existing routing data, never a replacement routing preset.
 use crate::{core::CorePorts, profile::*};
 use serde::{Deserialize, Serialize};
+use std::io::Read;
 
 pub const GROUP: &str = "本机代理上游";
 
@@ -328,6 +329,37 @@ pub struct Probe {
     pub checked_at_unix_ms: u128,
     pub elapsed_ms: u128,
     pub http_status: u16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exit_ip: Option<String>,
+}
+
+fn bounded_probe_output(
+    command: &mut std::process::Command,
+) -> std::io::Result<std::process::Output> {
+    use std::process::Stdio;
+
+    // Older curl releases only enforce --max-filesize for a known Content-Length.
+    const LIMIT: u64 = 65536 + 9; // Trace body and the two HTTP codes with separators.
+    let mut child = command.stdout(Stdio::piped()).spawn()?;
+    let mut stdout = Vec::new();
+    let read = child
+        .stdout
+        .take()
+        .expect("piped curl stdout")
+        .take(LIMIT + 1)
+        .read_to_end(&mut stdout);
+    if read.is_err() || stdout.len() as u64 > LIMIT {
+        let _ = child.kill();
+        child.wait()?;
+        return Err(read.err().unwrap_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "trace response too large")
+        }));
+    }
+    Ok(std::process::Output {
+        status: child.wait()?,
+        stdout,
+        stderr: Vec::new(),
+    })
 }
 
 /// Fixed, cookie-free HTTPS probe. No arbitrary URL, credentials, user curlrc, redirects or direct fallback.
@@ -365,7 +397,7 @@ pub fn probe(set: &ProfileSet, name: &str, ports: CorePorts) -> Result<Probe, St
         use std::os::windows::process::CommandExt;
         command.creation_flags(0x08000000);
     }
-    let output = command
+    command
         .args([
             "-q",
             "--socks5-basic",
@@ -380,27 +412,32 @@ pub fn probe(set: &ProfileSet, name: &str, ports: CorePorts) -> Result<Probe, St
             "8",
             "--max-filesize",
             "65536",
-            "--output",
-            if cfg!(windows) { "NUL" } else { "/dev/null" },
             "--write-out",
-            "%{http_code} %{http_connect}",
+            "\n%{http_code} %{http_connect}",
             "--user-agent",
             crate::http::USER_AGENT,
             "https://www.cloudflare.com/cdn-cgi/trace",
         ])
         .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .output();
+        .stderr(std::process::Stdio::null());
+    let output = bounded_probe_output(&mut command);
     let mut http_status = 0;
+    let mut exit_ip = None;
     let (status, code, message) = match output {
+        Err(error) if error.kind() == std::io::ErrorKind::InvalidData => (
+            "unknown",
+            "UPSTREAM_HTTPS_UNVERIFIED",
+            "测试站响应过大，未取得出口 IP",
+        ),
         Err(_) => (
             "unknown",
             "UPSTREAM_PROBE_UNAVAILABLE",
             "无法启动系统 curl，未取得网络证据",
         ),
         Ok(out) => {
-            let body = String::from_utf8_lossy(&out.stdout);
-            let mut fields = body.split_whitespace();
+            let response = String::from_utf8_lossy(&out.stdout);
+            let (body, metrics) = response.rsplit_once('\n').unwrap_or_default();
+            let mut fields = metrics.split_whitespace();
             http_status = fields.next().and_then(|v| v.parse().ok()).unwrap_or(0);
             let connect_status = fields
                 .next()
@@ -413,6 +450,9 @@ pub fn probe(set: &ProfileSet, name: &str, ports: CorePorts) -> Result<Probe, St
                     "代理要求认证；当前管理器仅支持免认证本机端口",
                 )
             } else if out.status.success() && http_status == 200 {
+                exit_ip = crate::providers::parse_cf_trace(body)
+                    .ok()
+                    .map(|trace| trace.ip);
                 (
                     "pass",
                     "UPSTREAM_HTTPS_OK",
@@ -444,6 +484,7 @@ pub fn probe(set: &ProfileSet, name: &str, ports: CorePorts) -> Result<Probe, St
         code,
         message,
         http_status,
+        exit_ip,
         elapsed_ms: started.elapsed().as_millis(),
         checked_at_unix_ms: std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)

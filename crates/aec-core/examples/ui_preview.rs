@@ -110,7 +110,12 @@ impl SetupBackend for Preview {
         command: aec_core::local_upstream::Command,
     ) -> Result<serde_json::Value, Vec<FieldError>> {
         let mut set = self.profiles.lock().unwrap();
-        if let aec_core::local_upstream::Command::Probe { .. } = command {
+        if let aec_core::local_upstream::Command::Probe { name } = &command {
+            if name == "xxyun" {
+                return Ok(
+                    serde_json::json!({"probe":{"status":"pass","code":"UPSTREAM_HTTPS_OK","message":"通过该代理完成测试站 HTTPS 请求","exitIp":"203.0.113.7"}}),
+                );
+            }
             return Ok(
                 serde_json::json!({"probe":{"status":"unknown","code":"PREVIEW_NO_NETWORK","message":"隔离预览不访问外部网络"}}),
             );

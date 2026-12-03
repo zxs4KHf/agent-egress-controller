@@ -51,7 +51,7 @@ MCP 使用官方 2025-11-25 JSON-RPC 生命周期与 newline-delimited stdio tra
 | `aec_upstream_save` | `{"name":"Clash","host":"127.0.0.1","port":7890,"protocol":"http"}` | 新增或按稳定名称修改；不替换路由预设，不自动选择新成员 |
 | `aec_upstream_select` | `{"name":"Clash"}` | 选择已保存普通上游，绝不取消保护站点 |
 | `aec_upstream_delete` | `{"name":"Clash"}` | 删除非当前、未被其他规则直接引用的成员 |
-| `aec_upstream_probe` | `{"name":"Clash"}` | 仅检测，不修改；返回 pass/fail/unknown、错误码、检查时间与 HTTP 状态 |
+| `aec_upstream_probe` | `{"name":"Clash"}` | 仅检测，不修改。返回 pass/fail/unknown、错误码、检查时间与 HTTP 状态。测试站返回有效 IP 时附 `exitIp` |
 
 地址枚举为 `127.0.0.1`、`localhost`、`::1`，协议为 `http`、`socks5`；示例端口不代表用户的实际配置。不要使用 AEC 自己的端口、控制口或 DNS 端口。最多 16 个免认证本机端点，名称是不可变标识；不得传密码、远程地址、URL、任意命令或 force。首次接入会保留原唯一被规则引用的普通上游，例如 XxYun。多个旧上游分别被引用时拒绝自动合并，不能擅自抹掉用途差异。
 
