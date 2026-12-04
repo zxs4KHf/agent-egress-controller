@@ -523,9 +523,18 @@ impl<P: Platform> Controller<P> {
         if self.enabled(profile).system_proxy {
             if let Some(p) = before.system_proxy.value() {
                 let target = self.system_proxy_target(profile);
-                if *p != target {
+                let mut restore = p.clone();
+                // Preflight checks port ownership. A stale reference to this install's
+                // manual proxy cannot be a daily route after we stop its core.
+                if p.flags == target.flags
+                    && p.proxy_server == target.proxy_server
+                    && p.auto_config_url.is_none()
+                {
+                    restore.flags &= !crate::model::proxy_flags::PROXY;
+                }
+                if restore != target {
                     plan.push((
-                        GlobalValue::SystemProxy { value: p.clone() },
+                        GlobalValue::SystemProxy { value: restore },
                         GlobalValue::SystemProxy { value: target },
                     ));
                 }
@@ -649,7 +658,15 @@ impl<P: Platform> Controller<P> {
         self.set(Mode::Entering, Some(Phase::Global))?;
         for (before, after) in self.plan(profile, &snap) {
             let real = gate.allows(after.item());
-            if real {
+            let already_set = matches!(&after, GlobalValue::SystemProxy { value }
+                if snap.system_proxy.value() == Some(value));
+            if real && already_set {
+                // The stale proxy needs an exit record, not a write at entry.
+                // The user may have selected an independent proxy since the snapshot.
+                if !matches!(self.platform.read_global(after.item()), Ok(now) if now == after) {
+                    continue;
+                }
+            } else if real {
                 if let Err(f) = self.platform.write_global(&after) {
                     return self.abort(profile, f);
                 }
@@ -1390,6 +1407,7 @@ mod tests {
         /// What every browser check page reports.
         signals: RefCell<Option<BrowserSignals>>,
         cooperation_status: Cell<Status>,
+        proxy_on_core_up: RefCell<Option<ProxySettings>>,
     }
 
     fn good_signals() -> BrowserSignals {
@@ -1421,6 +1439,7 @@ mod tests {
                 stubborn: Cell::new(false),
                 signals: RefCell::new(Some(good_signals())),
                 cooperation_status: Cell::new(Status::Unknown),
+                proxy_on_core_up: RefCell::new(None),
             }
         }
         fn failing(step: &'static str) -> Self {
@@ -1467,6 +1486,9 @@ mod tests {
         fn core_up(&self, _: &AgentProfile, _: bool) -> Result<(), Fault> {
             self.fail("core_up")?;
             self.core_running.set(true);
+            if let Some(proxy) = self.proxy_on_core_up.borrow_mut().take() {
+                self.host.borrow_mut().proxy = proxy;
+            }
             Ok(())
         }
         fn core_down(&self) -> Result<(), Fault> {
@@ -1631,6 +1653,67 @@ mod tests {
         let s: Settings = serde_json::from_str(r#"{"takeoverEnabled":true}"#).unwrap();
         assert!(s.takeover_enabled);
         assert_eq!(s.core_ports(), CorePorts::default());
+    }
+
+    #[test]
+    fn exit_clears_an_aec_proxy_left_behind_before_entering() {
+        let d = tmp("stale-self-proxy");
+        let mut c = open(FakePlatform::new(), &d, true);
+        let mut p = profile();
+        p.proxy_scope.mode = ProxyScopeMode::SystemAndExplicit;
+        let target = c.system_proxy_target(&p);
+        c.platform().host.borrow_mut().proxy = target.clone();
+        c.enter(&p, EnterOptions::default()).unwrap();
+        assert_eq!(c.platform().host.borrow().proxy, target);
+        assert!(!c
+            .platform()
+            .writes
+            .borrow()
+            .iter()
+            .any(|v| v.item() == GlobalItem::SystemProxy));
+        assert_eq!(c.exit().unwrap().mode_after, Mode::Daily);
+        let restored = c.platform().host.borrow().proxy.clone();
+        assert!(
+            !restored.proxy_enabled(),
+            "daily traffic must not use the stopped core"
+        );
+    }
+
+    #[test]
+    fn entering_with_a_stale_aec_proxy_preserves_a_new_external_choice() {
+        let d = tmp("stale-proxy-external-race");
+        let mut c = open(FakePlatform::new(), &d, true);
+        let mut p = profile();
+        p.proxy_scope.mode = ProxyScopeMode::SystemAndExplicit;
+        let target = c.system_proxy_target(&p);
+        let mut external = target.clone();
+        external.proxy_server = Some("127.0.0.1:7897".into());
+        c.platform().host.borrow_mut().proxy = target;
+        *c.platform().proxy_on_core_up.borrow_mut() = Some(external.clone());
+        c.enter(&p, EnterOptions::default()).unwrap();
+        assert_eq!(c.platform().host.borrow().proxy, external);
+        assert_eq!(c.exit().unwrap().mode_after, Mode::Daily);
+        assert_eq!(c.platform().host.borrow().proxy, external);
+        assert!(!c
+            .platform()
+            .writes
+            .borrow()
+            .iter()
+            .any(|v| v.item() == GlobalItem::SystemProxy));
+    }
+
+    #[test]
+    fn exit_restores_an_independent_proxy_on_the_same_port() {
+        let d = tmp("independent-same-port");
+        let mut c = open(FakePlatform::new(), &d, true);
+        let mut p = profile();
+        p.proxy_scope.mode = ProxyScopeMode::SystemAndExplicit;
+        let mut original = c.system_proxy_target(&p);
+        original.proxy_server = Some(format!("192.0.2.3:{}", c.platform().core_port()));
+        c.platform().host.borrow_mut().proxy = original.clone();
+        c.enter(&p, EnterOptions::default()).unwrap();
+        assert_eq!(c.exit().unwrap().mode_after, Mode::Daily);
+        assert_eq!(c.platform().host.borrow().proxy, original);
     }
 
     #[test]
