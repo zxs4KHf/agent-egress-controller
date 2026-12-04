@@ -523,9 +523,18 @@ impl<P: Platform> Controller<P> {
         if self.enabled(profile).system_proxy {
             if let Some(p) = before.system_proxy.value() {
                 let target = self.system_proxy_target(profile);
-                if *p != target {
+                let mut restore = p.clone();
+                // Preflight checks port ownership. A stale reference to this install's
+                // manual proxy cannot be a daily route after we stop its core.
+                if p.flags == target.flags
+                    && p.proxy_server == target.proxy_server
+                    && p.auto_config_url.is_none()
+                {
+                    restore.flags &= !crate::model::proxy_flags::PROXY;
+                }
+                if restore != target {
                     plan.push((
-                        GlobalValue::SystemProxy { value: p.clone() },
+                        GlobalValue::SystemProxy { value: restore },
                         GlobalValue::SystemProxy { value: target },
                     ));
                 }
@@ -1631,6 +1640,38 @@ mod tests {
         let s: Settings = serde_json::from_str(r#"{"takeoverEnabled":true}"#).unwrap();
         assert!(s.takeover_enabled);
         assert_eq!(s.core_ports(), CorePorts::default());
+    }
+
+    #[test]
+    fn exit_clears_an_aec_proxy_left_behind_before_entering() {
+        let d = tmp("stale-self-proxy");
+        let mut c = open(FakePlatform::new(), &d, true);
+        let mut p = profile();
+        p.proxy_scope.mode = ProxyScopeMode::SystemAndExplicit;
+        let target = c.system_proxy_target(&p);
+        c.platform().host.borrow_mut().proxy = target.clone();
+        c.enter(&p, EnterOptions::default()).unwrap();
+        assert_eq!(c.platform().host.borrow().proxy, target);
+        assert_eq!(c.exit().unwrap().mode_after, Mode::Daily);
+        let restored = c.platform().host.borrow().proxy.clone();
+        assert!(
+            !restored.proxy_enabled(),
+            "daily traffic must not use the stopped core"
+        );
+    }
+
+    #[test]
+    fn exit_restores_an_independent_proxy_on_the_same_port() {
+        let d = tmp("independent-same-port");
+        let mut c = open(FakePlatform::new(), &d, true);
+        let mut p = profile();
+        p.proxy_scope.mode = ProxyScopeMode::SystemAndExplicit;
+        let mut original = c.system_proxy_target(&p);
+        original.proxy_server = Some(format!("192.0.2.3:{}", c.platform().core_port()));
+        c.platform().host.borrow_mut().proxy = original.clone();
+        c.enter(&p, EnterOptions::default()).unwrap();
+        assert_eq!(c.exit().unwrap().mode_after, Mode::Daily);
+        assert_eq!(c.platform().host.borrow().proxy, original);
     }
 
     #[test]
