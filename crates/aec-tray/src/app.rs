@@ -639,13 +639,17 @@ impl Worker {
     }
 
     fn keep(&mut self) {
+        let p = agent_profile(&self.layout.data_dir);
         match self.controller.keep_system_proxy() {
-            None => {}
-            // The UI observes the latched conflict and shows one error dialog per session.
-            Some(KeepOutcome::Changed { .. }) => {}
+            Some(KeepOutcome::SwitchOff(_)) => {
+                self.publish(Some("系统代理开关已关闭，正在核对设置并重新检测…"));
+                if self.controller.recheck(&p).is_err() {
+                    let _ = self.controller.invalidate_routing_checks();
+                }
+            }
+            None | Some(KeepOutcome::Changed { .. }) => {}
             Some(KeepOutcome::Failed(e)) => self.note("系统代理巡检失败", &e, true),
         }
-        let p = agent_profile(&self.layout.data_dir);
         if self.last_cooperation_probe.elapsed() >= std::time::Duration::from_secs(5) {
             match self.controller.observe_cooperation(&p) {
                 Ok(true) => self.publish(Some("系统代理协作证据已变化，请查看 G7 站点协作范围")),
