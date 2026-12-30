@@ -352,6 +352,8 @@ fn is_ready(report: &CheckReport) -> bool {
 /// What [`Controller::keep_system_proxy`] did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KeepOutcome {
+    /// Only the enable bit changed. A full recheck owns the guarded write.
+    SwitchOff(ProxySettings),
     /// An external change was observed. No system setting is rewritten (ADR-0004).
     Changed {
         found: String,
@@ -359,9 +361,15 @@ pub enum KeepOutcome {
     Failed(String),
 }
 
+fn switch_only(expected: &ProxySettings, actual: &ProxySettings) -> bool {
+    let mut disabled = expected.clone();
+    disabled.flags &= !crate::model::proxy_flags::PROXY;
+    expected.proxy_enabled() && actual == &disabled
+}
+
 pub struct Controller<P: Platform> {
     platform: P,
-    last_proxy_change: Option<GlobalValue>,
+    proxy_repairs: Vec<std::time::Instant>,
     settings: Settings,
     state_path: PathBuf,
     snapshots: SnapshotStore,
@@ -392,7 +400,7 @@ impl<P: Platform> Controller<P> {
         let recovery_pending = state.mode != Mode::Daily;
         let c = Self {
             platform,
-            last_proxy_change: None,
+            proxy_repairs: Vec::new(),
             settings,
             snapshots: SnapshotStore::new(data_dir),
             log: Logger::new(data_dir),
@@ -564,7 +572,6 @@ impl<P: Platform> Controller<P> {
         );
 
         // E1 preflight: nothing has changed yet, so a failure simply returns.
-        self.last_proxy_change = None;
         self.state.system_proxy_conflict = false;
         let problems: Vec<_> = validate_agent_profile(profile)
             .into_iter()
@@ -748,7 +755,15 @@ impl<P: Platform> Controller<P> {
     /// (G4, R10), with missing required checks filled in as unknown.
     fn full_report(&mut self, profile: &AgentProfile) -> CheckReport {
         // A user-requested recheck must not erase a takeover seen before the next timer tick.
-        self.keep_system_proxy();
+        let repair = match self.keep_system_proxy() {
+            Some(KeepOutcome::SwitchOff(expected))
+                if profile.proxy_scope.mode == ProxyScopeMode::SystemAndExplicit
+                    && self.system_proxy_target(profile) == expected =>
+            {
+                Some(self.restore_switch(expected))
+            }
+            _ => None,
+        };
         let mut report = self.platform.run_checks(profile);
 
         // Browser entries started in this session: G5, R3–R5 from their check pages.
@@ -846,7 +861,51 @@ impl<P: Platform> Controller<P> {
                 json!({"code":"SYSTEM_PROXY_CHANGED","source":"G6","recovery":"exit_and_reenter"}),
             );
         }
+        if let Some(result) = repair {
+            let ready = is_ready(&report);
+            let (outcome, message) = match result {
+                Ok(()) if ready => ("ready", "系统代理开关已自动打开，重新检测通过。"),
+                Ok(()) => ("unverified", "已尝试打开系统代理开关，重新检测未通过。"),
+                Err(reason) => (reason, "系统代理未能自动恢复，请检查代理设置后退出再进入。"),
+            };
+            self.event(
+                if ready { Level::Info } else { Level::Warn },
+                "observe.system_proxy.repair",
+                json!({"reason":"switch_off","attempts":self.proxy_repairs.len(),"result":outcome}),
+            );
+            if let Some(g6) = report.results.iter_mut().find(|r| r.id == "G6") {
+                *g6 = g6.clone().with("自动恢复", message);
+            }
+        }
         report
+    }
+
+    fn restore_switch(&mut self, expected: ProxySettings) -> Result<(), &'static str> {
+        use std::time::{Duration, Instant};
+        self.proxy_repairs
+            .retain(|t| t.elapsed() < Duration::from_secs(600));
+        let result = if self.proxy_repairs.len() >= 3 {
+            Err("limit")
+        } else {
+            // Worker thread only. Let a multi-step settings change settle before comparing again.
+            std::thread::sleep(Duration::from_millis(250));
+            match self.platform.read_global(GlobalItem::SystemProxy) {
+                Ok(GlobalValue::SystemProxy { value }) if value == expected => Ok(()),
+                Ok(GlobalValue::SystemProxy { value }) if switch_only(&expected, &value) => {
+                    self.proxy_repairs.push(Instant::now());
+                    self.platform
+                        .write_global(&GlobalValue::SystemProxy { value: expected })
+                        .map_err(|_| "write_failed")
+                }
+                Ok(_) => Err("concurrent_change"),
+                Err(_) => Err("read_failed"),
+            }
+        };
+        if result.is_err() {
+            self.state.system_proxy_conflict = true;
+            let _ = self.persist();
+        }
+        result
     }
 
     /// G6 (SPEC 4.5): with system-level routing on, the system proxy must point at the core.
@@ -880,6 +939,16 @@ impl<P: Platform> Controller<P> {
                     value.auto_config_url.as_deref().unwrap_or("none")
                 );
                 if self.state.system_proxy_gate.state == GateState::Open {
+                    // A switch flipped during network checks must fail G6 now, but leave
+                    // the next observation free to compare with the journal and repair.
+                    if switch_only(&target, &value) && self.owned_proxy() == Some(&target) {
+                        return Some(CheckResult::new(
+                            "G6",
+                            Kind::Hard,
+                            Status::Fail,
+                            Some("system_proxy_disabled"),
+                        ));
+                    }
                     CheckResult::new("G6", Kind::Hard, Status::Fail, Some("system_proxy_changed"))
                         .with("system proxy", seen)
                         .with("wanted", want)
@@ -905,27 +974,33 @@ impl<P: Platform> Controller<P> {
         Some(r)
     }
 
+    fn owned_proxy(&self) -> Option<&ProxySettings> {
+        self.state.journal.iter().rev().find_map(|e| match e {
+            JournalEntry::Global {
+                after: GlobalValue::SystemProxy { value },
+                dry_run: false,
+                ..
+            } => Some(value),
+            _ => None,
+        })
+    }
+
     /// Observe the system proxy while Agent mode runs. An external change is a conflict, not a
     /// reason to compete for a single Windows-wide setting (ADR-0004).
     pub fn keep_system_proxy(&mut self) -> Option<KeepOutcome> {
         if !matches!(self.state.mode, Mode::AgentReady | Mode::AgentUnverified) {
             return None;
         }
-        if self.settings.client_cooperation || self.state.system_proxy_gate.state != GateState::Open
+        if self.recovery_pending
+            || self.settings.client_cooperation
+            || self.state.system_proxy_gate.state != GateState::Open
         {
             return None;
         }
         if self.state.system_proxy_conflict {
             return None;
         }
-        let ours = self.state.journal.iter().rev().find_map(|e| match e {
-            JournalEntry::Global {
-                after: after @ GlobalValue::SystemProxy { .. },
-                dry_run: false,
-                ..
-            } => Some(after.clone()),
-            _ => None,
-        })?;
+        let ours = self.owned_proxy()?.clone();
         let current = match self.platform.read_global(GlobalItem::SystemProxy) {
             Ok(v) => v,
             Err(f) => {
@@ -946,15 +1021,18 @@ impl<P: Platform> Controller<P> {
                 return Some(KeepOutcome::Failed(f.to_string()));
             }
         };
-        if current == ours {
-            self.last_proxy_change = None;
+        if matches!(&current, GlobalValue::SystemProxy {value} if value == &ours) {
             if let Err(e) = self.proxy_check(Status::Pass, None) {
                 return Some(KeepOutcome::Failed(e.to_string()));
             }
             return None;
         }
-        if self.last_proxy_change.as_ref() == Some(&current) {
-            return None;
+        if matches!(&current, GlobalValue::SystemProxy {value} if switch_only(&ours, value)) {
+            self.state.last_report = None;
+            if let Err(e) = self.set(Mode::AgentUnverified, None) {
+                return Some(KeepOutcome::Failed(e.to_string()));
+            }
+            return Some(KeepOutcome::SwitchOff(ours));
         }
         self.state.system_proxy_conflict = true;
         self.state.mode = Mode::AgentUnverified;
@@ -964,7 +1042,6 @@ impl<P: Platform> Controller<P> {
         if let Err(e) = self.persist() {
             return Some(KeepOutcome::Failed(e.to_string()));
         }
-        self.last_proxy_change = Some(current.clone());
         let found = match &current {
             GlobalValue::SystemProxy { value } if value.proxy_enabled() => value
                 .proxy_server
@@ -1408,6 +1485,7 @@ mod tests {
         signals: RefCell<Option<BrowserSignals>>,
         cooperation_status: Cell<Status>,
         proxy_on_core_up: RefCell<Option<ProxySettings>>,
+        change_after_read: RefCell<Option<ProxySettings>>,
     }
 
     fn good_signals() -> BrowserSignals {
@@ -1440,6 +1518,7 @@ mod tests {
                 signals: RefCell::new(Some(good_signals())),
                 cooperation_status: Cell::new(Status::Unknown),
                 proxy_on_core_up: RefCell::new(None),
+                change_after_read: RefCell::new(None),
             }
         }
         fn failing(step: &'static str) -> Self {
@@ -1565,7 +1644,12 @@ mod tests {
             if self.fail_read_global.get() {
                 return Err(Fault::new("ADAPTER_READ_FAILED", "test"));
             }
-            let h = self.host.borrow();
+            let h = self.host.borrow().clone();
+            if item == GlobalItem::SystemProxy {
+                if let Some(next) = self.change_after_read.borrow_mut().take() {
+                    self.host.borrow_mut().proxy = next;
+                }
+            }
             Ok(match item {
                 GlobalItem::Timezone => GlobalValue::Timezone {
                     windows_id: h.timezone.windows_id.clone(),
@@ -2007,6 +2091,71 @@ mod tests {
     }
 
     #[test]
+    fn switch_off_cannot_override_other_choices_or_exit() {
+        for scenario in [
+            "address", "pac", "bypass", "flags", "race", "exit", "write", "hard",
+        ] {
+            let mut c = open(FakePlatform::new(), &tmp(&format!("off-{scenario}")), true);
+            let p = system_scope();
+            c.enter(&p, EnterOptions::default()).unwrap();
+            let writes = c.platform().writes.borrow().len();
+            let mut off = c.platform().host.borrow().proxy.clone();
+            off.flags = proxy_flags::DIRECT;
+            match scenario {
+                "address" => off.proxy_server = None,
+                "pac" => off.auto_config_url = Some("https://example.invalid/test.pac".into()),
+                "bypass" => off.bypass = Some("example.invalid".into()),
+                "flags" => off.flags |= proxy_flags::AUTO_DETECT,
+                "race" => {
+                    let mut next = off.clone();
+                    next.proxy_server = None;
+                    *c.platform().change_after_read.borrow_mut() = Some(next);
+                }
+                "hard" => c.platform.hard = Status::Unknown,
+                "write" => c.platform.fail_restore_write.set(true),
+                _ => {}
+            }
+            c.platform().host.borrow_mut().proxy = off.clone();
+            if scenario == "exit" {
+                c.exit().unwrap();
+                assert_eq!(c.keep_system_proxy(), None);
+                assert!(!c.platform().host.borrow().proxy.proxy_enabled());
+                continue;
+            }
+            let report = c.recheck(&p).unwrap();
+            assert_eq!(c.state().mode, Mode::AgentUnverified, "{scenario}");
+            assert!(!is_ready(&report));
+            if scenario == "hard" {
+                assert!(c.platform().host.borrow().proxy.proxy_enabled());
+                assert_eq!(g6(&report).status, Status::Pass);
+            } else {
+                assert!(c.state().system_proxy_conflict, "{scenario}");
+                assert_eq!(c.platform().writes.borrow().len(), writes);
+                if scenario == "race" {
+                    off.proxy_server = None;
+                }
+                assert_eq!(c.platform().host.borrow().proxy, off);
+            }
+        }
+    }
+
+    #[test]
+    fn switch_only_rechecks_and_limits_writes() {
+        let mut c = open(FakePlatform::new(), &tmp("switch-only"), true);
+        let p = system_scope();
+        c.enter(&p, EnterOptions::default()).unwrap();
+        let writes = c.platform().writes.borrow().len();
+        for i in 1..=4 {
+            c.platform().host.borrow_mut().proxy.flags = proxy_flags::DIRECT;
+            let report = c.recheck(&p).unwrap();
+            assert_eq!(is_ready(&report), i <= 3);
+            assert_eq!(c.state().system_proxy_conflict, i == 4);
+            assert_eq!(c.platform().writes.borrow().len(), writes + i.min(3));
+            assert!(c.platform().core_running.get());
+        }
+    }
+
+    #[test]
     fn an_external_proxy_change_is_reported_without_competing_writes() {
         let d = tmp("keep");
         let mut c = open(FakePlatform::new(), &d, true);
@@ -2084,6 +2233,8 @@ mod tests {
         c.enter(&prof, EnterOptions::default()).unwrap();
         let writes = c.platform().writes.borrow().len();
         c.platform().host.borrow_mut().proxy.flags = proxy_flags::DIRECT;
+        c.platform().host.borrow_mut().proxy.auto_config_url =
+            Some("https://example.invalid/proxy.pac".into());
         let report = c.recheck(&prof).unwrap();
         assert_eq!(g6(&report).status, Status::Fail);
         assert!(c.state().system_proxy_conflict);

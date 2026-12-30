@@ -13,6 +13,8 @@
 
 > 支持“沿用当前系统代理，仅选定站点固定 ISP”：Clash Verge Rev 2.5.8 默认订阅脚本持久安装/撤销、只读运行规则核对及可选 DNS/ECS 权威回证。保存规则不等于激活或已保护；由用户在 Clash 手动重新激活。全局浏览器设置当前仅支持普通 Edge，排除 Chrome / Chrome for Testing 与使用它们的指纹浏览器。公开下载以 [Releases](https://github.com/zxs4KHf/agent-egress-controller/releases/latest) 为准；推送代码不会自动升级本机网关。
 
+**未发布**　AEC 本地接管时，如果只有系统代理开关被关闭，程序会静默打开开关并重新检测。10 分钟内最多写回 3 次。地址、绕过列表、自动配置脚本或其他标志改变时不会覆盖，超过次数仍按红色冲突处理。
+
 **0.5.9：系统代理被改写时明确显示红色冲突。** AEC 本地接管期间，托盘与看板变红，并弹出“检测到系统代理已经被更改”的错误提醒。请正常退出 Agent 模式，关闭其他客户端的“系统代理”开关，再重新进入；无需重启 Windows。AEC 不抢回代理、不自动停服，重新检测或把端口改回去不会清除本次冲突。Agent 可读取 `aec_state.systemProxyConflict`；详见 [0.5.9 验证与回滚](docs/RELEASE-0.5.9.md)。公开下载仍以 Releases 为准。
 
 [0.5.9 下载与更新说明](https://github.com/zxs4KHf/agent-egress-controller/releases/tag/v0.5.9)：新用户选择安装 EXE 或便携 ZIP；老用户在托盘「设置与维护 → 检查完整更新」升级。0.5.3 及之后的更新器只下载变化组件；本次含核心修复，不能只更新界面，安装前仍须确认短暂断连。旧版兼容与一次性更新器引导见[升级指南](docs/UPDATING.md)。
